@@ -17,3 +17,17 @@ To run tests, you'll need to start a local hardhat node on port 9545:
 ```
 npx hardhat node --port 9545
 ```
+
+## Publishing a package release
+
+Create a published GitHub release named `v<package.json version>` after the
+version change is reviewed and merged. The `published` release event runs
+`.github/workflows/publish.yml`, which publishes that tag's package to npm.
+Merging a version change alone does not publish it.
+
+If an existing published release has no successful npm publication, run
+**Publish Package to npmjs** manually from Actions on `master`, supplying its
+`release_tag` (for example `v1.4.1`). The workflow requires a published release,
+checks out its tag rather than master, and verifies the package version matches.
+It does not delete or move tags. Check npm first: an already published package
+version cannot be overwritten.
