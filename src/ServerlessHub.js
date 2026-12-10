@@ -109,6 +109,7 @@ hub.post("/", async (req, res) => {
   // Use a custom logger if provided. Otherwise, initialize a local logger.
   // Note: no reason to put this into the try-catch since a logger is required to throw the error.
   const logger = customLogger || createNewLogger();
+  let botConfigs = {}; // Declared outside the try so the error handler can read each bot's spokeFailureLogLevel.
   try {
     logger.debug({ at: "ServerlessHub", message: "Running Serverless hub query", reqBody: req.body, hubConfig });
 
@@ -231,7 +232,6 @@ hub.post("/", async (req, res) => {
     // Note that each promise is a race between the serverlessSpoke command and a `_rejectAfterDelay`. This places an
     // upper bound on how long each spoke can take to respond, acting as a timeout for each spoke call.
     let promiseArray = [];
-    let botConfigs = {};
     for (const botName in configObject) {
       const [, spokeCustomNodeUrl] = _getProviderAndUrl(configObject[botName]);
       const singleChainId = nodeUrlToChainIdCache[spokeCustomNodeUrl];
@@ -355,27 +355,34 @@ hub.post("/", async (req, res) => {
         message: "Some spoke calls returned errors (details)🚨",
         output: errorOutput,
       });
-      logger.error({
-        at: "ServerlessHub",
-        message: "Some spoke calls returned errors 🚨",
-        retriedSpokes: errorOutput.retriedOutputs,
-        errorOutputs: Object.keys(errorOutput.errorOutputs).map((spokeName) => {
-          try {
-            return {
-              spokeName: spokeName,
-              errorReported:
-                errorOutput.errorOutputs[spokeName]?.execResponse?.stderr ??
-                errorOutput.errorOutputs[spokeName].message ??
-                errorOutput.errorOutputs[spokeName].reason ??
-                errorOutput.errorOutputs[spokeName],
-            };
-          } catch (err) {
-            return "Hub unable to parse error"; // `errorMessages` is in an unexpected JSON shape.
-          }
-        }), // eslint-disable-line indent
-        validOutputs: Object.keys(errorOutput.validOutputs), // eslint-disable-line indent
-        notificationPath: "infrastructure-error",
-      });
+      // Group the failing spokes by their configured log level and emit one log per level, error last.
+      const spokeNamesByLevel = lodash.groupBy(Object.keys(errorOutput.errorOutputs), (spokeName) =>
+        _getSpokeFailureLogLevel(botConfigs[spokeName])
+      );
+      for (const level of ["warn", "error"]) {
+        if (!spokeNamesByLevel[level]) continue;
+        logger[level]({
+          at: "ServerlessHub",
+          message: "Some spoke calls returned errors 🚨",
+          retriedSpokes: errorOutput.retriedOutputs,
+          errorOutputs: spokeNamesByLevel[level].map((spokeName) => {
+            try {
+              return {
+                spokeName: spokeName,
+                errorReported:
+                  errorOutput.errorOutputs[spokeName]?.execResponse?.stderr ??
+                  errorOutput.errorOutputs[spokeName].message ??
+                  errorOutput.errorOutputs[spokeName].reason ??
+                  errorOutput.errorOutputs[spokeName],
+              };
+            } catch (err) {
+              return "Hub unable to parse error"; // `errorMessages` is in an unexpected JSON shape.
+            }
+          }), // eslint-disable-line indent
+          validOutputs: Object.keys(errorOutput.validOutputs), // eslint-disable-line indent
+          notificationPath: "infrastructure-error",
+        });
+      }
     }
 
     await delay(waitForLoggerDelay); // Wait a few seconds to be sure the the winston logs are processed upstream.
@@ -636,6 +643,13 @@ function _processSpokeResponse(botKey, spokeResponse, validOutputs, errorOutputs
       runIds: spokeResponse?.value?.runIds,
     };
   }
+}
+
+// Level at which the hub reports a bot's spoke failure. A bot sets `spokeFailureLogLevel: "warn"` in its config (next to
+// `spokeUrlName`) so that its failures are reported without paging. Any other value, or none, means "error", so a
+// misspelt value cannot silence a paging bot.
+function _getSpokeFailureLogLevel(botConfig) {
+  return botConfig?.spokeFailureLogLevel === "warn" ? "warn" : "error";
 }
 
 // Returns a promise that is rejected after seconds delay. Used to limit how long a spoke can run for.

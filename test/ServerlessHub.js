@@ -15,7 +15,7 @@ const timeoutSpoke = require("../test-helpers/TimeoutSpokeMock.js");
 // Custom winston transport module to monitor winston log outputs
 const winston = require("winston");
 const sinon = require("sinon");
-const { SpyTransport, lastSpyLogIncludes, spyLogIncludes, lastSpyLogLevel } = require("@risk-labs/logger");
+const { SpyTransport, lastSpyLogIncludes, spyLogIncludes, lastSpyLogLevel, spyLogLevel } = require("@risk-labs/logger");
 
 // Use Hardhat Network to create additional providers with different chain IDs.
 const { createHardhatNetworkProvider } = require("hardhat/internal/hardhat-network/provider/provider");
@@ -423,6 +423,81 @@ describe("ServerlessHub.js", function () {
     ); // Check that the valid output is the expected bot
     assert.isTrue(responseObject.output.errorOutputs["testServerlessMonitorError"].error.includes("code 1")); // invalid path error
     assert.isTrue(responseObject.output.errorOutputs["testServerlessMonitorError2"].error.includes("code 1")); // invalid oo error
+  });
+  it("ServerlessHub logs failures at each bot's spokeFailureLogLevel", async function () {
+    const testBucket = "test-bucket"; // name of the config bucket.
+    const testConfigFile = "test-config-file"; // name of the config file.
+    const startingBlockNumber = Number(await provider.getBlockNumber()); // block number to search from for monitor
+
+    const hubConfig = {
+      testServerlessMonitorError: {
+        // No level set, so the failure is logged as an error.
+        serverlessCommand: "false",
+        environmentVariables: { CUSTOM_NODE_URL: network.config.url },
+      },
+      testServerlessMonitorWarn: {
+        serverlessCommand: "false",
+        spokeFailureLogLevel: "warn",
+        environmentVariables: { CUSTOM_NODE_URL: network.config.url },
+      },
+      testServerlessMonitorMisspelt: {
+        // Unrecognised values fall back to error.
+        serverlessCommand: "false",
+        spokeFailureLogLevel: "warning",
+        environmentVariables: { CUSTOM_NODE_URL: network.config.url },
+      },
+    };
+    // Set env variables for the hub to pull from. Add the startingBlockNumber and the hubConfig.
+    setEnvironmentVariable(`lastQueriedBlockNumber-${defaultChainId}-${testConfigFile}`, startingBlockNumber);
+    setEnvironmentVariable(`${testBucket}-${testConfigFile}`, JSON.stringify(hubConfig));
+
+    const errorResponse = await sendHubRequest({ bucket: testBucket, configFile: testConfigFile });
+    assert.equal(errorResponse.res.statusCode, 500); // error code
+    assert.equal(Object.keys(JSON.parse(errorResponse.res.text).output.errorOutputs).length, 3);
+
+    // One warn log for the warn-level bot, then one error log for the rest, both with the usual message.
+    const spokeNames = (messageIndex) => hubSpy.getCall(messageIndex).lastArg.errorOutputs.map((o) => o.spokeName);
+    assert.equal(spyLogLevel(hubSpy, -2), "warn");
+    assert.isTrue(spyLogIncludes(hubSpy, -2, "Some spoke calls returned errors"));
+    assert.deepEqual(spokeNames(-2), ["testServerlessMonitorWarn"]);
+    assert.equal(lastSpyLogLevel(hubSpy), "error");
+    assert.isTrue(lastSpyLogIncludes(hubSpy, "Some spoke calls returned errors"));
+    assert.deepEqual(spokeNames(-1), ["testServerlessMonitorError", "testServerlessMonitorMisspelt"]);
+  });
+  it("ServerlessHub logs no error when only warn-level bots time out", async function () {
+    const testBucket = "test-bucket"; // name of the config bucket.
+    const testConfigFile = "test-config-file"; // name of the config file.
+    const startingBlockNumber = Number(await provider.getBlockNumber()); // block number to search from for monitor
+
+    const hubConfig = {
+      testServerlessMonitorWarn: {
+        serverlessCommand: "true",
+        spokeFailureLogLevel: "warn",
+        environmentVariables: { CUSTOM_NODE_URL: network.config.url },
+      },
+    };
+    // Set env variables for the hub to pull from. Add the startingBlockNumber and the hubConfig.
+    setEnvironmentVariable(`lastQueriedBlockNumber-${defaultChainId}-${testConfigFile}`, startingBlockNumber);
+    setEnvironmentVariable(`${testBucket}-${testConfigFile}`, JSON.stringify(hubConfig));
+
+    // Point a hub at a spoke that replies after 5 seconds, with a 1 second spoke timeout, so the call and its retry time out.
+    const timeoutSpokeInstance = await timeoutSpoke.Poll(8085, 5);
+    const testHubPort = 8086;
+    const testHubInstance = await hub.Poll(hubSpyLogger, testHubPort, "http://localhost:8085", network.config.url, {
+      rejectSpokeDelay: 1,
+    });
+
+    const rejectedResponse = await sendHubRequest({ bucket: testBucket, configFile: testConfigFile }, testHubPort);
+    assert.equal(rejectedResponse.res.statusCode, 500); // error code
+    assert.isTrue(rejectedResponse.res.text.includes("The spoke call took longer than 1 seconds to reply"));
+
+    assert.equal(lastSpyLogLevel(hubSpy), "warn");
+    assert.isTrue(lastSpyLogIncludes(hubSpy, "Some spoke calls returned errors"));
+    assert.isTrue(lastSpyLogIncludes(hubSpy, "testServerlessMonitorWarn"));
+    assert.isFalse(hubSpy.getCalls().some((call) => call.lastArg.level === "error"));
+
+    testHubInstance.close();
+    timeoutSpokeInstance.close();
   });
   it("ServerlessHub can correctly inject common config into child configs", async function () {
     const testBucket = "test-bucket"; // name of the config bucket.
